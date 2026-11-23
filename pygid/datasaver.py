@@ -499,7 +499,10 @@ class DataSaver:
         elif isinstance(self.original_path, str):
             filename = [str(Path(self.original_path).resolve())] * size
         else:
-            filename = self.original_path
+            # No source path available (e.g. sample was built from raw image
+            # data instead of a file path) - fall back to empty filenames so
+            # ExpMetadata's type validation still accepts the field.
+            filename = [''] * size
 
         if self.exp_metadata is None:
             self.exp_metadata = ExpMetadata(filename=filename)
