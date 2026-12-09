@@ -1,5 +1,7 @@
+import os
 import h5py
 import numpy as np
+import warnings
 from dataclasses import dataclass
 from pprint import pprint
 
@@ -52,7 +54,7 @@ class NexusFile:
         entry_dict = {}
         with h5py.File(self.path, "r") as root:
             for entry in root:
-                # try:
+                try:
                     img_type, axes, description, shape = get_entry_type(root, entry)
                     entry_dict[entry] = {
                         "img_type": img_type.decode() if isinstance(img_type, bytes) else img_type,
@@ -64,6 +66,9 @@ class NexusFile:
                         "description": description,
                         "shape": shape,
                     }
+                except (ValueError, KeyError) as e:
+                    warnings.warn(f"Skipping entry '{entry}' in {self.path}: {e}")
+                    continue
 
         if not entry_dict:
             raise ValueError("No valid entries found")
@@ -389,6 +394,300 @@ class NexusFile:
                 _set_techniques_info_single_entry(root[f"{entry}/instrument/techniques"], techniques_info)
             else:
                 raise TypeError(f"entry {entry} is not a string")
+
+    def combine_frames(self, entry=None, average_all=False, sum_all=False,
+                       number_to_average=None, number_to_sum=None):
+        """
+        Averages or sums frames already stored in a saved NeXus entry,
+        in place (mirrors `Conversion`'s `average_all`/`sum_all`/
+        `number_to_average`/`number_to_sum`).
+
+        `frame_num`, `filename`, `frame_ind` and `angle_of_incidence` are
+        reduced along with the signal so they stay aligned with it.
+        `angle_of_incidence` is always averaged, even under `sum_all`,
+        since summing an incidence angle has no physical meaning. Axes
+        datasets (`q_xy`, `q_z`, ...) are left untouched. Any
+        `data/analysis` group is trimmed to one `frameNNNNN` subgroup per
+        combined frame, each emptied of its peak/match results, since
+        those no longer correspond to the combined frames.
+
+        Parameters
+        ----------
+        entry : str or None, optional
+            NXentry group to combine. If None, applies to all entries.
+        average_all : bool, optional
+            Average all frames of the entry into one. Default is False.
+        sum_all : bool, optional
+            Sum all frames of the entry into one. Default is False.
+        number_to_average : int, optional
+            Number of consecutive frames to average into one. Default is None.
+        number_to_sum : int, optional
+            Number of consecutive frames to sum into one. Default is None.
+
+        Raises
+        ------
+        ValueError
+            If the entry does not exist, options conflict, or none is given.
+        """
+        number_to_combine = _check_combine_keys(average_all, sum_all, number_to_average, number_to_sum)
+        op = 'sum' if (sum_all or number_to_sum) else 'mean'
+
+        if entry is None:
+            entries = list(self.entry_dict)
+        elif isinstance(entry, str):
+            entries = [entry]
+        else:
+            raise TypeError(f"entry {entry} is not a string")
+
+        with h5py.File(self.path, "r+") as root:
+            for e in entries:
+                if e not in root:
+                    raise ValueError(f"Entry {e} not found")
+                self._combine_single_entry(root, e, op, average_all, sum_all, number_to_combine)
+
+        _repack_h5_file(self.path)
+        self.entry_dict = self.read_structure()
+
+    def _combine_single_entry(self, root, entry, op, average_all, sum_all, number_to_combine):
+        data_group = root[f"{entry}/data"]
+        img_type = self.entry_dict[entry]['img_type']
+        n_frames = data_group[img_type].shape[0]
+
+        blocks = _build_combine_blocks(n_frames, average_all, sum_all, number_to_combine)
+
+        _combine_dataset_blocks(data_group, img_type, blocks, op, resizable=True)
+
+        if 'frame_ind' in data_group:
+            del data_group['frame_ind']
+            data_group.create_dataset('frame_ind', data=np.arange(len(blocks), dtype=np.float32), maxshape=(None,))
+
+        for name in ('frame_num', 'filename'):
+            if name in data_group:
+                _combine_dataset_blocks(data_group, name, blocks, 'first')
+
+        instrument_group = root[f"{entry}/instrument"]
+        if 'angle_of_incidence' in instrument_group:
+            _combine_dataset_blocks(instrument_group, 'angle_of_incidence', blocks, 'mean')
+
+        analysis_path = f"{entry}/data/analysis"
+        if analysis_path in root:
+            _clear_stale_analysis_frames(root[analysis_path], len(blocks))
+
+    def delete_peaks(self, entry=None, frame=None, type=None):
+        """
+        Deletes peak-detection/fitting/matching results from
+        `data/analysis/frameNNNNN` groups, in place.
+
+        Parameters
+        ----------
+        entry : str or None, optional
+            NXentry group to delete peaks from. If None, applies to all entries.
+        frame : int, list or None, optional
+            Frame index (or list of indices) to delete peaks from. If None,
+            applies to every frame.
+        type : {'detected', 'fitted', 'matched_segments', 'matched_rings'}
+            Which results to delete:
+                - 'detected': `detected_peaks` (mlgidDETECT)
+                - 'fitted': `fitted_peaks` and `fitted_peaks_errors` (pygidFIT)
+                - 'matched_segments': all `matched_segments_*` datasets (mlgidMATCH)
+                - 'matched_rings': all `matched_rings_*` datasets (mlgidMATCH)
+
+        Raises
+        ------
+        ValueError
+            If the entry does not exist or type is not one of the above.
+        """
+        fixed_field_names = {
+            'detected': ['detected_peaks'],
+            'fitted': ['fitted_peaks', 'fitted_peaks_errors'],
+        }
+        if type not in fixed_field_names and type not in ('matched_segments', 'matched_rings'):
+            raise ValueError(
+                "type must be one of 'detected', 'fitted', 'matched_segments', 'matched_rings', "
+                f"got {type!r}"
+            )
+
+        if entry is None:
+            entries = list(self.entry_dict)
+        elif isinstance(entry, str):
+            entries = [entry]
+        else:
+            raise TypeError(f"entry {entry} is not a string")
+
+        if frame is None:
+            wanted_frame_names = None
+        elif isinstance(frame, int):
+            wanted_frame_names = {f"frame{str(frame).zfill(5)}"}
+        elif isinstance(frame, (list, np.ndarray)):
+            wanted_frame_names = {f"frame{str(i).zfill(5)}" for i in frame}
+        else:
+            raise TypeError("frame must be int, list or None")
+
+        with h5py.File(self.path, "r+") as root:
+            for e in entries:
+                if e not in root:
+                    raise ValueError(f"Entry {e} not found")
+                analysis_path = f"{e}/data/analysis"
+                if analysis_path not in root:
+                    continue
+                self._delete_peaks_single_entry(root[analysis_path], wanted_frame_names, type, fixed_field_names)
+
+    def _delete_peaks_single_entry(self, analysis_group, wanted_frame_names, type, fixed_field_names):
+        frame_names = sorted(
+            name for name in analysis_group
+            if name.startswith('frame') and isinstance(analysis_group[name], h5py.Group)
+        )
+        if wanted_frame_names is not None:
+            frame_names = [name for name in frame_names if name in wanted_frame_names]
+
+        for name in frame_names:
+            frame_group = analysis_group[name]
+            if type in fixed_field_names:
+                fields_to_delete = fixed_field_names[type]
+            else:
+                prefix = f"{type}_"
+                fields_to_delete = [field for field in frame_group if field.startswith(prefix)]
+            for field in fields_to_delete:
+                if field in frame_group:
+                    del frame_group[field]
+
+def _clear_stale_analysis_frames(analysis_group, new_n_frames):
+    """Keeps one emptied frameNNNNN subgroup per combined frame; drops the rest."""
+    frame_names = sorted(
+        name for name in analysis_group
+        if name.startswith('frame') and isinstance(analysis_group[name], h5py.Group)
+    )
+    for name in frame_names:
+        idx = int(name[len('frame'):])
+        if idx >= new_n_frames:
+            del analysis_group[name]
+        else:
+            frame_group = analysis_group[name]
+            for field in list(frame_group.keys()):
+                del frame_group[field]
+
+
+def _check_combine_keys(average_all, sum_all, number_to_average, number_to_sum):
+    """Validates combine_frames options, mirroring Conversion.check_keys."""
+    if average_all and sum_all:
+        raise ValueError("average_all and sum_all cannot be used at the same time")
+    if (number_to_average is not None) and (number_to_sum is not None):
+        raise ValueError("number_to_average and number_to_sum cannot be used at the same time")
+    for num in (number_to_average, number_to_sum):
+        if num is not None:
+            if not (isinstance(num, int) and num > 0):
+                raise ValueError("number_to_average/number_to_sum must be positive integer")
+    number_to_combine = number_to_average or number_to_sum
+
+    if number_to_combine:
+        if average_all:
+            raise ValueError("average_all and number_to_average/number_to_sum cannot be used at the same time")
+        if sum_all:
+            raise ValueError("sum_all and number_to_average/number_to_sum cannot be used at the same time")
+    if not (average_all or sum_all or number_to_combine):
+        raise ValueError("One of average_all, sum_all, number_to_average or number_to_sum must be specified")
+    return number_to_combine
+
+
+def _build_combine_blocks(n_frames, average_all, sum_all, number_to_combine):
+    """Splits frame indices into blocks to be combined, mirroring Conversion.update_conversion."""
+    if average_all or sum_all:
+        return [list(range(n_frames))]
+
+    blocks_full = n_frames // number_to_combine
+    blocks = [list(range(i, i + number_to_combine))
+             for i in range(0, blocks_full * number_to_combine, number_to_combine)]
+    remaining = n_frames % number_to_combine
+    if remaining > 0:
+        warnings.warn(f"{remaining} frames left, combining them separately.")
+        blocks.append(list(range(n_frames - remaining, n_frames)))
+    return blocks
+
+
+def _combine_dataset_blocks(group, name, blocks, op, resizable=False):
+    """
+    Reduces one dataset's leading (frame) axis block-wise, in place,
+    streaming from disk instead of loading the whole dataset into memory.
+
+    resizable=True recreates the dataset chunked/unlimited (like
+    DataSaver.create_dataset) so later DataSaver calls can still append
+    frames; used only for the main signal dataset.
+    """
+    dset = group[name]
+    dtype = dset.dtype
+    attrs = dict(dset.attrs)
+    frame_shape = dset.shape[1:]
+    is_numeric = np.issubdtype(dtype, np.floating) or np.issubdtype(dtype, np.integer)
+
+    tmp_name = f"{name}__combine_tmp"
+    if tmp_name in group:
+        del group[tmp_name]
+    create_kwargs = {"shape": (len(blocks),) + frame_shape, "dtype": dtype}
+    if resizable:
+        create_kwargs["maxshape"] = (None,) + frame_shape
+        create_kwargs["chunks"] = True
+    else:
+        create_kwargs["maxshape"] = None
+    new_dset = group.create_dataset(tmp_name, **create_kwargs)
+
+    for i, block in enumerate(blocks):
+        reduced = _stream_reduce_block(dset, block[0], block[-1] + 1, op)
+        if is_numeric:
+            reduced = np.asarray(reduced).astype(dtype)
+        new_dset[i] = reduced
+
+    del group[name]
+    group.move(tmp_name, name)
+    group[name].attrs.update(attrs)
+
+
+def _stream_reduce_block(dset, start, stop, op, chunk_size=64):
+    """
+    Reduces dset[start:stop] along axis 0, chunk_size frames at a time,
+    NaN-aware like np.nanmean/np.nansum -- except a pixel that is NaN in
+    every frame of the block stays NaN instead of becoming 0.
+    """
+    if op == 'first':
+        return dset[start]
+
+    acc_sum, acc_count = None, None
+    for s in range(start, stop, chunk_size):
+        e = min(s + chunk_size, stop)
+        sub = np.asarray(dset[s:e])
+        if np.issubdtype(sub.dtype, np.floating):
+            nan_mask = np.isnan(sub)
+            sub_sum = np.where(nan_mask, 0, sub).sum(axis=0)
+            sub_count = (~nan_mask).sum(axis=0)
+        else:
+            sub_sum = sub.sum(axis=0)
+            sub_count = sub.shape[0]
+        acc_sum = sub_sum if acc_sum is None else acc_sum + sub_sum
+        acc_count = sub_count if acc_count is None else acc_count + sub_count
+
+    all_nan = acc_count == 0
+    if op == 'sum':
+        result = acc_sum
+    elif op == 'mean':
+        with np.errstate(invalid='ignore', divide='ignore'):
+            result = acc_sum / acc_count
+    else:
+        raise ValueError(f"Unknown combine operation {op}")
+
+    if np.any(all_nan):
+        result = np.where(all_nan, np.nan, result)
+    return result
+
+
+def _repack_h5_file(path):
+    """Rewrites the file into a fresh copy and swaps it in, since HDF5 doesn't
+    reclaim space freed by deleting/recreating datasets in place."""
+    tmp_path = f"{path}.repack.tmp"
+    with h5py.File(path, "r") as src, h5py.File(tmp_path, "w") as dst:
+        dst.attrs.update(src.attrs)
+        for key in src:
+            src.copy(key, dst, key)
+    os.replace(tmp_path, path)
+
 
 def _set_techniques_info_single_entry(h5grp, information_list, overwrite = False):
         for i, info_dict in enumerate(information_list):

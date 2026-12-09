@@ -316,7 +316,10 @@ def get_clims(img, lower_percentile=5, upper_percentile=95):
 
     Positive values are used if available. The limits are taken from the
     specified percentiles. If the percentile range collapses (vmin >= vmax),
-    the full data range is used instead.
+    the full data range is used instead. If that still gives vmin <= 0 (no
+    positive signal at all, e.g. a blocked-beam or fully masked frame), a
+    small positive fallback range is used, since a caller passing these
+    straight into matplotlib.colors.LogNorm requires vmin > 0.
 
     Parameters
     ----------
@@ -346,6 +349,14 @@ def get_clims(img, lower_percentile=5, upper_percentile=95):
     else:
         vmin = np.nanmin(img)
         vmax = np.nanmax(img)
+
+    # A frame with no positive signal (blocked beam, fully masked) gives
+    # vmin=vmax=0 here - LogNorm requires vmin > 0 and would otherwise
+    # crash with "Invalid vmin or vmax" at plot time, aborting the caller.
+    if vmin <= 0:
+        vmin = 1e-10
+        if vmax <= vmin:
+            vmax = vmin * 10
 
     return vmin, vmax
 
